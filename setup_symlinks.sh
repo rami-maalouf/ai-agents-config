@@ -138,6 +138,13 @@ for skill_name in t3-fork co-ceo metacognitive-architect thought-partner read-al
     safe_link "../../.agents/skills/$skill_name" ~/.claude/skills/"$skill_name"
 done
 
+# expose the footage ingest skill through the configured local harnesses
+for skill_dir in ~/.agents/skills ~/.codex/skills ~/.claude/skills ~/.cursor/skills \
+    ~/.gemini/skills ~/.gemini/antigravity/skills ~/.config/opencode/skills; do
+    mkdir -p "$skill_dir"
+    safe_link "$CONFIG_DIR/skills/raw-footage-ingest" "$skill_dir/raw-footage-ingest"
+done
+
 link_skill_collections
 
 echo "All symlinks have been safely created!"
