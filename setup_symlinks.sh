@@ -1,15 +1,16 @@
 #!/bin/bash
 
 # define paths
-CONFIG_DIR="/Users/rami/Documents/life-os/ai-agents-config"
-WORKSPACE_DIR="/Users/rami/Documents/life-os"
+CONFIG_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)" || exit 1
+WORKSPACE_DIR="$(dirname "$CONFIG_DIR")"
 MODE="${1:-all}"
 
 case "$MODE" in
     all) echo "Setting up symlinks for all AI agents..." ;;
     --collections-only) echo "Setting up project skill collections..." ;;
+    --hd-gif-only) echo "Setting up hd-gif..." ;;
     *)
-        echo "Usage: bash setup_symlinks.sh [--collections-only]"
+        echo "Usage: bash setup_symlinks.sh [--collections-only | --hd-gif-only]"
         exit 2
         ;;
 esac
@@ -30,7 +31,7 @@ safe_link() {
         mv "$target_link" "$backup_path"
     fi
 
-    ln -sfn "$source_file" "$target_link"
+    ln -sfn "$source_file" "$target_link" || return 1
     echo "  [Linked] $target_link -> $source_file"
 }
 
@@ -93,6 +94,23 @@ link_skill_collections() {
     done
 }
 
+link_hd_gif() {
+    local skill_dir
+    # avoid the shared ~/.agents/skills path, which Gemini CLI auto-discovers.
+    for skill_dir in ~/.claude/skills ~/.codex/skills ~/.cursor/skills \
+        ~/.gemini/config/skills ~/.config/opencode/skills; do
+        mkdir -p "$skill_dir" || return 1
+        safe_link "$CONFIG_DIR/skills/hd-gif" "$skill_dir/hd-gif" || return 1
+    done
+    mkdir -p ~/.gemini/commands || return 1
+    safe_link "$CONFIG_DIR/gemini/commands/hd-gif.toml" ~/.gemini/commands/hd-gif.toml
+}
+
+if [ "$MODE" = "--hd-gif-only" ]; then
+    link_hd_gif
+    exit $?
+fi
+
 if [ "$MODE" = "--collections-only" ]; then
     link_skill_collections
     echo "All project skill collections have been linked!"
@@ -144,6 +162,8 @@ for skill_dir in ~/.agents/skills ~/.codex/skills ~/.claude/skills ~/.cursor/ski
     mkdir -p "$skill_dir"
     safe_link "$CONFIG_DIR/skills/raw-footage-ingest" "$skill_dir/raw-footage-ingest"
 done
+
+link_hd_gif || exit 1
 
 link_skill_collections
 

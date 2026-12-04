@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: benchmark/run [DIRECTORY]
+
+Reproduces the measurements in SKILL.md. Renders the test clips with
+make-fixtures, encodes each clip with make-gif at gifski's defaults and at
+settings in and around make-gif's search, then runs make-gif's automatic
+search. Prints Markdown tables of each GIF's size and two scores against the
+source at 1920x1080 and 30 fps:
+
+  - SSIMULACRA 2, the score make-gif compares resolutions with, from
+    scripts/score-gif: the 10th percentile over every third frame, where 100
+    means identical
+  - ColorVideoVDP in just-objectionable differences (JOD), where 10 means
+    identical, modelling a 24-inch 1080p monitor; only when its cvvdp command
+    is installed (uv tool install --python 3.12 cvvdp), since it needs PyTorch
+
+Keeps the clips and GIFs in DIRECTORY when given one, and otherwise deletes
+them when it finishes. Needs macOS with Swift, ffmpeg, gifski and ssimulacra2
+(brew install ffmpeg gifski jpeg-xl). Takes about 10 minutes, and about 30
+with ColorVideoVDP on Apple silicon.
+EOF
+}
+
+temporary_directory=''
+cvvdp=''
+make_gif=''
+score_gif=''
+directory=''
+clips=(ui motion gradients)
+clip_labels='Scrolling UI, 8 s | Full-frame motion, 3 s | Gradients, 3 s'
+
+main() {
+  case "${1:-}" in
+    -h | --help) usage; exit 0 ;;
+  esac
+  directory=${1:-}
+  if [ -z "$directory" ]; then
+    temporary_directory=$(mktemp -d "${TMPDIR:-/tmp}/hd-gif-benchmark.XXXXXX")
+    trap 'rm -rf "$temporary_directory"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    directory=$temporary_directory
+  fi
+  cvvdp=$(command -v cvvdp || true)
+  local benchmark_directory
+  benchmark_directory=$(cd "$(dirname "$0")" && pwd -P)
+  make_gif="$benchmark_directory/../scripts/make-gif"
+  score_gif="$benchmark_directory/../scripts/score-gif"
+  "$benchmark_directory/make-fixtures" "$directory"
+
+  local settings=(
+    '--quality 90 --motion-quality 90 --lossy-quality 90'
+    '--quality 90 --motion-quality 100 --lossy-quality 100'
+    '--quality 70 --motion-quality 100 --lossy-quality 100'
+    '--quality 70 --motion-quality 90 --lossy-quality 90'
+    '--quality 50 --motion-quality 100 --lossy-quality 100'
+    '--quality 50 --motion-quality 90 --lossy-quality 90'
+    '--height 720 --quality 90 --motion-quality 100 --lossy-quality 100'
+    '--height 720 --quality 70 --motion-quality 100 --lossy-quality 100'
+    '--height 720 --quality 70 --motion-quality 90 --lossy-quality 90'
+    '--height 540 --quality 90 --motion-quality 100 --lossy-quality 100'
+  )
+  local separator
+  separator="| --- |$(printf ' --- |%.0s' "${clips[@]}")"
+  echo
+  echo "| Settings | $clip_labels |"
+  echo "$separator"
+  local flags flag_list index=0 clip cells label
+  for flags in "${settings[@]}"; do
+    read -r -a flag_list <<<"$flags"
+    index=$(( index + 1 ))
+    label=''
+    [ "$index" -ne 1 ] || label=" (gifski's defaults)"
+    cells=''
+    for clip in "${clips[@]}"; do
+      "$make_gif" --force --max-size 0 "${flag_list[@]}" "$directory/$clip.mp4" "$directory/$clip-$index.gif" >/dev/null 2>&1
+      cells="$cells | $(measure "$directory/$clip-$index.gif" "$directory/$clip.mp4" '')"
+    done
+    echo "| \`$flags\`$label$cells |"
+  done
+
+  echo
+  echo '| Clip | make-gif picks | Result |'
+  echo '| --- | --- | --- |'
+  automatic ui 'Scrolling UI, 8 s' '' 15
+  automatic ui 'Scrolling UI, first 3 s' 3 15
+  automatic motion 'Full-frame motion, 3 s' '' 15
+  automatic gradients 'Gradients, 3 s' '' 15
+  automatic gradients 'Gradients, 3 s, under 8 MB' '' 8
+
+  echo
+  echo "| Alternative | $clip_labels |"
+  echo "$separator"
+  alternatives
+}
+
+alternatives() {
+  local clip cells
+  if command -v gifsicle >/dev/null; then
+    local options option_list
+    for options in '-O3' '-O3 --lossy=80'; do
+      read -r -a option_list <<<"$options"
+      cells=''
+      for clip in "${clips[@]}"; do
+        gifsicle "${option_list[@]}" "$directory/$clip-1.gif" -o "$directory/$clip-gifsicle.gif" 2>/dev/null
+        cells="$cells | $(measure "$directory/$clip-gifsicle.gif" "$directory/$clip.mp4" '')"
+      done
+      echo "| \`gifsicle $options\` on gifski's defaults$cells |"
+    done
+  else
+    echo "| gifsicle | skipped: gifsicle is not installed |$(printf ' |%.0s' "${clips[@]:1}")"
+  fi
+  local dither
+  for dither in sierra2_4a none; do
+    cells=''
+    for clip in "${clips[@]}"; do
+      ffmpeg -nostdin -hide_banner -loglevel error -y -i "$directory/$clip.mp4" \
+        -lavfi "fps=30,split[a][b];[a]palettegen=stats_mode=diff[palette];[b][palette]paletteuse=dither=$dither:diff_mode=rectangle" \
+        "$directory/$clip-ffmpeg.gif"
+      cells="$cells | $(measure "$directory/$clip-ffmpeg.gif" "$directory/$clip.mp4" '')"
+    done
+    echo "| ffmpeg \`palettegen=stats_mode=diff\`, \`paletteuse=dither=$dither:diff_mode=rectangle\`$cells |"
+  done
+}
+
+automatic() {
+  local clip=$1 label=$2 end=$3 max_size=$4
+  local gif="$directory/$clip-automatic${end:+-$end}-$max_size.gif" line
+  local trim=()
+  [ -z "$end" ] || trim=(--end "$end")
+  line=$("$make_gif" --force --max-size "$max_size" ${trim[@]+"${trim[@]}"} "$directory/$clip.mp4" "$gif" 2>/dev/null)
+  local picked=${line##*, with }
+  echo "| $label | \`${picked%.}\` | $(measure "$gif" "$directory/$clip.mp4" "$end") |"
+}
+
+measure() {
+  local gif=$1 source=$2 end=$3
+  local reference="${source%.mp4}${end:+-$end}-reference"
+  if [ ! -d "$reference" ]; then
+    local trim=()
+    [ -z "$end" ] || trim=(-t "$end")
+    mkdir -p "$reference"
+    ffmpeg -nostdin -hide_banner -loglevel error -i "$source" ${trim[@]+"${trim[@]}"} \
+      -vf 'fps=30,scale=1920:1080:flags=lanczos+accurate_rnd+full_chroma_int,format=rgb24' "$reference/frame%06d.png"
+    if [ -n "$cvvdp" ]; then
+      ffmpeg -nostdin -hide_banner -loglevel error -framerate 30 -i "$reference/frame%06d.png" \
+        -c:v ffv1 -pix_fmt gbrp "$reference.mkv"
+    fi
+  fi
+
+  local cell
+  cell="$(awk -v bytes="$(wc -c <"$gif" | tr -d ' ')" 'BEGIN { printf "%.1f MB", bytes / 1000000 }'), $("$score_gif" "$gif" "$reference" 30)"
+  if [ -n "$cvvdp" ]; then
+    local video="${gif%.gif}.mkv" frame_count
+    frame_count=$(find "$reference" -name 'frame*.png' | wc -l | tr -d ' ')
+    ffmpeg -nostdin -hide_banner -loglevel error -y -i "$gif" \
+      -vf 'fps=30,scale=1920:1080:flags=lanczos,format=gbrp' -frames:v "$frame_count" -c:v ffv1 "$video"
+    cell="$cell, $("$cvvdp" -q --ffmpeg-cc --device mps -d standard_fhd -t "$video" -r "$reference.mkv" 2>/dev/null |
+      awk 'END { printf "%.2f JOD", $1 }')"
+    rm -f "$video"
+  fi
+  echo "$cell"
+}
+
+main "$@"

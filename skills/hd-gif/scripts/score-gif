@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: score-gif GIF REFERENCE_DIRECTORY FPS
+
+Prints how close GIF is to the video frames in REFERENCE_DIRECTORY, named
+frame000001.png onward at FPS: SSIMULACRA 2's 10th percentile over every third
+frame, where 100 means identical. Taking the 10th percentile counts a burst of
+bad frames, such as during a scroll. make-gif compares resolutions with this
+score, and benchmark/run reports it. Needs ffmpeg and ssimulacra2
+(brew install ffmpeg jpeg-xl).
+EOF
+}
+
+samples=''
+
+main() {
+  case "${1:-}" in
+    -h | --help) usage; exit 0 ;;
+  esac
+  if [ $# -ne 3 ]; then
+    usage >&2
+    exit 2
+  fi
+  local gif=$1 reference_directory=$2 fps=$3
+  local width height sample_interval=3
+  IFS=x read -r width height <<<"$(ffprobe -v error -show_entries stream=width,height -of csv=s=x:p=0 "$reference_directory/frame000001.png")"
+
+  samples=$(mktemp -d "${TMPDIR:-/tmp}/score-gif.XXXXXX")
+  trap 'rm -rf "$samples"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  ffmpeg -nostdin -hide_banner -loglevel error -i "$gif" \
+    -vf "fps=$fps,select='not(mod(n\\,$sample_interval))',scale=$width:$height:flags=lanczos,format=rgb24" \
+    -fps_mode passthrough -compression_level 1 "$samples/frame%06d.png" ||
+    fail "ffmpeg could not decode '$gif' to compare it; its error is above."
+
+  local sample reference_number=1 reference
+  for sample in "$samples"/frame*.png; do
+    reference="$reference_directory/$(printf 'frame%06d.png' "$reference_number")"
+    [ -f "$reference" ] || break
+    printf '%s\0%s\0' "$reference" "$sample"
+    reference_number=$(( reference_number + sample_interval ))
+  done | xargs -0 -n 2 -P "$(getconf _NPROCESSORS_ONLN)" ssimulacra2 >"$samples/scores" ||
+    fail "ssimulacra2 could not compare '$gif' with the video's frames; its error is above."
+  sort -n "$samples/scores" | awk '{ score[NR] = $1 } END { printf "%.1f\n", score[int((NR - 1) * 0.1) + 1] }'
+}
+
+fail() {
+  echo "score-gif: $*" >&2
+  exit 1
+}
+
+main "$@"

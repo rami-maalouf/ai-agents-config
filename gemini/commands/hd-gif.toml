@@ -1,0 +1,8 @@
+description = "Convert a video to a high-quality GIF."
+prompt = """
+I explicitly invoked hd-gif. Read ~/.codex/skills/hd-gif/SKILL.md and follow
+its instructions for the conversion. Resolve {baseDir} to
+~/.codex/skills/hd-gif.
+
+My arguments: {{args}}
+"""

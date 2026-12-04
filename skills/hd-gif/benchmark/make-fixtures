@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: benchmark/make-fixtures DIRECTORY
+
+Writes the synthetic 1920x1080 test clips the benchmark measures into DIRECTORY:
+
+  ui.mp4         8 s at 60 fps of an app page that scrolls and pauses, like a
+                 screen recording
+  motion.mp4     3 s at 30 fps of ffmpeg's mandelbrot zoom, where nearly every
+                 pixel changes every frame, like camera footage
+  gradients.mp4  3 s at 30 fps of ffmpeg's gradients source with eight colors,
+                 smooth gradients that fill the frame, like a sky or a blurred
+                 background
+
+Needs macOS with Swift (xcode-select --install) to render the app page, and ffmpeg.
+EOF
+}
+
+swift_temporary_directory=''
+
+main() {
+  case "${1:-}" in
+    -h | --help) usage; exit 0 ;;
+    '') usage >&2; exit 2 ;;
+  esac
+  local directory=$1
+  local benchmark_directory
+  benchmark_directory=$(cd "$(dirname "$0")" && pwd -P)
+  mkdir -p "$directory"
+
+  # Give swift its own TMPDIR, because it leaves an empty TemporaryDirectory folder behind on every run
+  swift_temporary_directory=$(mktemp -d "${TMPDIR:-/tmp}/hd-gif-swift.XXXXXX")
+  trap 'rm -rf "$swift_temporary_directory"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  TMPDIR=$swift_temporary_directory swift "$benchmark_directory/render-page.swift" "$directory/page.png"
+  local bt709='scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709'
+  local scroll_offset='if(lt(t,1),0,if(lt(t,3),(t-1)*600,if(lt(t,4),1200,if(lt(t,6),1200+(t-4)*600,2400))))'
+  encode "$directory/ui.mp4" -loop 1 -framerate 60 -i "$directory/page.png" -t 8 \
+    -vf "crop=1920:1080:0:'$scroll_offset',$bt709"
+  encode "$directory/motion.mp4" -f lavfi -i 'mandelbrot=s=1920x1080:r=30' -t 3 -vf "$bt709"
+  # Name all eight colors, because the gradients source picks unnamed ones at random whatever its seed
+  local gradient_colors='c0=0x0b1d51:c1=0x2e5eaa:c2=0x7fb7e6:c3=0xf2e8cf:c4=0xf4a261:c5=0xe76f51:c6=0x9b5de5:c7=0x2a9d8f'
+  encode "$directory/gradients.mp4" -f lavfi -i "gradients=s=1920x1080:r=30:n=8:seed=7:type=spiral:speed=0.01:$gradient_colors" -t 3 -vf "$bt709"
+}
+
+encode() {
+  local output=$1
+  shift
+  ffmpeg -nostdin -hide_banner -loglevel error -y "$@" -c:v libx264 -crf 16 -preset fast "$output"
+}
+
+main "$@"

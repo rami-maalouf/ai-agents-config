@@ -1,0 +1,352 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: make-gif [options] INPUT [OUTPUT]
+
+Makes a GIF of the video INPUT, sized for posting on X (Twitter). It samples the
+video at --fps, scales it down to fit --height, writes every frame to a PNG and
+encodes the PNGs with gifski. Unless a quality option is set, it starts from the
+highest-quality settings and steps down until the GIF fits under --max-size,
+comparing resolutions with score-gif. OUTPUT defaults to INPUT with its
+extension replaced by .gif.
+
+Options:
+  --start TIME          Start at TIME in the video: seconds (12.5) or [HH:]MM:SS[.ms].
+  --end TIME            Stop at TIME in the video, in the same format.
+  --fps N               Frame rate, 1 to 50 (default 30).
+  --height N            Fit within N pixels tall and N*16/9 wide (default 1080).
+                        Never scales up. To fit --max-size, make-gif steps down
+                        to two thirds and then half of N.
+  --quality N           gifski's palette quality, 1 to 100.
+  --motion-quality N    gifski's motion quality, 1 to 100. Lower leaves stale
+                        pixels behind moving content.
+  --lossy-quality N     gifski's LZW quality, 1 to 100, where 100 is lossless.
+                        Lower adds noise and streaks.
+                        Setting any of these three encodes once at --height
+                        with them, the others defaulting to 90, 100 and 100.
+  --max-size MB         Fit under MB megabytes (default 15, X's limit for GIFs
+                        uploaded from its website). 0 means no limit and one
+                        encode at the highest-quality settings, the fast way
+                        to preview.
+  --force               Overwrite OUTPUT if it exists.
+  -h, --help            Show this help.
+
+Exits 0 on success, 1 on an error, 2 on a usage error, and 3 when the GIF was
+written but is larger than --max-size even at the smallest settings tried.
+EOF
+}
+
+work_directory=''
+settings_by_preference=('90 100 100' '70 100 100' '70 90 90')
+hardware_options=()
+color_filters=''
+input_matrix=''
+
+main() {
+  local start='' end='' fps=30 height=1080 max_size=15 force=0
+  local quality='' motion_quality='' lossy_quality=''
+
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --force) force=1; shift; continue ;;
+      -h | --help) usage; exit 0 ;;
+      --) shift; break ;;
+      --start | --end | --fps | --height | --quality | --lossy-quality | --motion-quality | --max-size)
+        [ $# -ge 2 ] || usage_error "$1 needs a value."
+        ;;
+      -*) usage_error "Unknown option '$1'." ;;
+      *) break ;;
+    esac
+    case "$1" in
+      --start) start=$2 ;;
+      --end) end=$2 ;;
+      --fps) fps=$(integer_option "$1" 1 50 "$2") ;;
+      --height) height=$(integer_option "$1" 2 100000 "$2") ;;
+      --quality) quality=$(integer_option "$1" 1 100 "$2") ;;
+      --motion-quality) motion_quality=$(integer_option "$1" 1 100 "$2") ;;
+      --lossy-quality) lossy_quality=$(integer_option "$1" 1 100 "$2") ;;
+      --max-size)
+        [[ "$2" =~ ^[0-9]+(\.[0-9]+)?$ ]] ||
+          usage_error "--max-size takes a number of megabytes, such as 15 or 4.9, but got '$2'."
+        max_size=$2
+        ;;
+    esac
+    shift 2
+  done
+  if [ $# -lt 1 ] || [ $# -gt 2 ]; then
+    usage_error 'Pass the video to convert, and optionally the path of the GIF to write.'
+  fi
+  local input=$1
+  local output=${2:-}
+  if [ -z "$output" ]; then
+    case "${input##*/}" in
+      ?*.*) output="${input%.*}.gif" ;;
+      *) output="$input.gif" ;;
+    esac
+  fi
+
+  require_tools
+  [ -f "$input" ] || fail "'$input' does not exist or is not a file. Pass the path of a video file."
+  if [ "$output" -ef "$input" ]; then
+    fail "The output path '$output' is the input video. Pass an output path that ends in .gif."
+  fi
+  if [ -e "$output" ] && [ "$force" -eq 0 ]; then
+    fail "'$output' already exists, and make-gif does not overwrite files by default. Pass --force to replace it, or pass a different output path."
+  fi
+  local output_directory
+  output_directory=$(cd "$(dirname -- "$output")" 2>/dev/null && pwd -P) ||
+    fail "The folder for '$output' does not exist. Create it first, or pass an output path in an existing folder."
+  local output_path
+  output_path="$output_directory/$(basename -- "$output")"
+  [ -n "$(probe_stream "$input" width)" ] ||
+    fail "ffprobe found no video stream in '$input'. Pass a video file that ffmpeg can read, such as an .mp4 or .mov."
+  choose_color_conversion "$input"
+  local score_gif
+  score_gif="$(cd "$(dirname -- "$0")" && pwd -P)/score-gif"
+
+  work_directory=$(mktemp -d "${TMPDIR:-/tmp}/make-gif.XXXXXX")
+  trap 'rm -rf "$work_directory"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+
+  local heights=("$height") settings_list searching=0 palette_reach=3
+  if [ -n "$quality$motion_quality$lossy_quality" ]; then
+    settings_list=("${quality:-90} ${motion_quality:-100} ${lossy_quality:-100}")
+  else
+    searching=1
+    heights+=($(( height * 2 / 3 )) $(( height / 2 )))
+    settings_list=("${settings_by_preference[@]}")
+  fi
+
+  local candidate_height frames frame_dimensions previous_frame_dimensions='' reference='' last_height=''
+  local settings entry bytes fitting chosen='' chosen_score='' fitting_score smallest='' smallest_bytes=''
+  for candidate_height in "${heights[@]}"; do
+    frames="$work_directory/frames-$candidate_height"
+    extract_frames "$input" "$frames" "$fps" "$candidate_height" "$start" "$end"
+    frame_dimensions=$(frame_size "$frames")
+    [ "$frame_dimensions" != "$previous_frame_dimensions" ] || continue
+    previous_frame_dimensions=$frame_dimensions
+    reference=${reference:-$frames}
+    last_height=$candidate_height
+
+    fitting=''
+    for settings in "${settings_list[@]}"; do
+      entry="$candidate_height $settings"
+      encode_gif "$frames" "$entry" "$fps"
+      bytes=$(file_size "$(gif_path "$entry")")
+      if [ -z "$smallest" ] || [ "$bytes" -lt "$smallest_bytes" ]; then
+        smallest=$entry
+        smallest_bytes=$bytes
+      fi
+      if fits "$bytes" "$max_size"; then
+        fitting=$entry
+        break
+      fi
+      if [ "$searching" -eq 1 ] && [ "$settings" = "${settings_by_preference[0]}" ] &&
+        awk -v bytes="$bytes" -v max="$max_size" -v reach="$palette_reach" 'BEGIN { exit !(bytes > max * 1000000 * reach) }'; then
+        note "That is over $palette_reach times the limit, more than lower settings at this height can save, so make-gif skips them."
+        break
+      fi
+    done
+
+    if [ -z "$fitting" ]; then
+      [ -z "$chosen" ] || break
+      continue
+    fi
+    if [ -n "$chosen" ]; then
+      chosen_score=${chosen_score:-$("$score_gif" "$(gif_path "$chosen")" "$reference" "$fps")}
+      fitting_score=$("$score_gif" "$(gif_path "$fitting")" "$reference" "$fps")
+      note "SSIMULACRA 2 against the full-size frames, 10th percentile of frames (100 means identical): $chosen_score at $(frame_size "$work_directory/frames-${chosen%% *}"), $fitting_score at $frame_dimensions."
+      awk -v a="$fitting_score" -v c="$chosen_score" 'BEGIN { exit !(a > c) }' || break
+      chosen_score=$fitting_score
+    fi
+    chosen=$fitting
+    [ "${chosen#* }" != "${settings_by_preference[0]}" ] || break
+  done
+
+  if [ -z "$chosen" ] && [ "$searching" -eq 1 ]; then
+    entry="$last_height 50 90 90"
+    encode_gif "$work_directory/frames-$last_height" "$entry" "$fps"
+    bytes=$(file_size "$(gif_path "$entry")")
+    if [ "$bytes" -lt "$smallest_bytes" ]; then
+      smallest=$entry
+      smallest_bytes=$bytes
+    fi
+    ! fits "$bytes" "$max_size" || chosen=$entry
+  fi
+  local status=0
+  if [ -z "$chosen" ]; then
+    chosen=$smallest
+    status=3
+  fi
+
+  mv -f "$(gif_path "$chosen")" "$output_path"
+  report "$output_path" "$work_directory/frames-${chosen%% *}" "$reference" "$fps" "$chosen" "$max_size" "$status"
+  exit "$status"
+}
+
+choose_color_conversion() {
+  local input=$1 color_transfer
+  color_transfer=$(probe_stream "$input" color_transfer)
+  case "$color_transfer" in
+    smpte2084 | arib-std-b67)
+      ffmpeg -hide_banner -filters 2>/dev/null | grep ' scale_vt ' >/dev/null ||
+        fail "'$input' is HDR video ($color_transfer). make-gif converts HDR to SDR with ffmpeg's VideoToolbox filter scale_vt, which this ffmpeg build lacks; macOS builds have it. Convert the video to SDR first, for example with HandBrake, then rerun make-gif."
+      note "Converting HDR ($color_transfer) to SDR with VideoToolbox."
+      # Decode in software and upload the frames, because -hwaccel decoding skips rotation metadata
+      hardware_options=(-init_hw_device videotoolbox=vt -filter_hw_device vt)
+      color_filters='format=p010le,hwupload,scale_vt=color_matrix=bt709:color_primaries=bt709:color_transfer=bt709,hwdownload,format=p010le,'
+      input_matrix=':in_color_matrix=bt709'
+      return
+      ;;
+  esac
+  # Read untagged HD video as BT.709, the HD standard, instead of ffmpeg's default of BT.601
+  case "$(probe_stream "$input" color_space)" in
+    '' | unknown | unspecified)
+      if [ "$(probe_stream "$input" width)" -ge 1280 ] || [ "$(probe_stream "$input" height)" -gt 576 ]; then
+        input_matrix=':in_color_matrix=bt709'
+      fi
+      ;;
+  esac
+}
+
+extract_frames() {
+  local input=$1 frames_directory=$2 fps=$3 height=$4 start=$5 end=$6
+  local width=$(( height * 16 / 9 ))
+  mkdir -p "$frames_directory"
+
+  local trim_options=()
+  [ -z "$start" ] || trim_options+=(-ss "$start")
+  [ -z "$end" ] || trim_options+=(-to "$end")
+  local progress=-nostats
+  [ ! -t 2 ] || progress=-stats
+
+  local filters="fps=$fps,${color_filters}scale=w='min(iw,$width)':h='min(ih,$height)':force_original_aspect_ratio=decrease:flags=lanczos+accurate_rnd+full_chroma_int${input_matrix},format=rgb24"
+  # Expand the arrays this way because bash 3.2, which macOS ships, treats an empty array as unset under set -u
+  if ! ffmpeg -nostdin -hide_banner -loglevel error "$progress" \
+    ${hardware_options[@]+"${hardware_options[@]}"} \
+    ${trim_options[@]+"${trim_options[@]}"} -i "$input" \
+    -map 0:v:0 -vf "$filters" -fps_mode passthrough -compression_level 1 \
+    "$frames_directory/frame%06d.png"; then
+    fail "ffmpeg could not convert '$input' to frames; its error is above."
+  fi
+  [ -f "$frames_directory/frame000001.png" ] ||
+    fail "ffmpeg wrote no frames. The --start and --end times may lie outside the video; check them against its length."
+}
+
+encode_gif() {
+  local frames_directory=$1 entry=$2 fps=$3
+  local width height quality motion_quality lossy_quality gif
+  IFS=x read -r width height <<<"$(frame_size "$frames_directory")"
+  read -r _ quality motion_quality lossy_quality <<<"$entry"
+  gif=$(gif_path "$entry")
+  # Pass every setting, because gifski shrinks frames to about 800x600 without a size and lowers motion and lossy quality with --quality
+  local options=(--fps "$fps" --width "$width" --height "$height"
+    --quality "$quality" --motion-quality "$motion_quality" --lossy-quality "$lossy_quality")
+  [ -t 2 ] || options+=(--quiet)
+
+  # Pass relative frame names to keep the argument list short for long videos
+  if ! (cd "$frames_directory" && gifski "${options[@]}" --output "$gif" frame*.png); then
+    fail "gifski could not encode the frames; its error is above."
+  fi
+  note "$(settings_flags "$entry") gives ${width}x$height, $(format_size "$(file_size "$gif")")."
+}
+
+gif_path() {
+  printf '%s' "$work_directory/${1// /-}.gif"
+}
+
+report() {
+  local output_path=$1 frames_directory=$2 reference_directory=$3 fps=$4 entry=$5 max_size=$6 status=$7
+  local frame_count size seconds dimensions width height
+  frame_count=$(find "$frames_directory" -name 'frame*.png' | wc -l | tr -d ' ')
+  size=$(format_size "$(file_size "$output_path")")
+  seconds=$(awk -v frames="$frame_count" -v fps="$fps" 'BEGIN { printf "%.1f", frames / fps }')
+  dimensions=$(frame_size "$frames_directory")
+  echo "Wrote $output_path: $dimensions, $frame_count frames at $fps fps (${seconds} s), $size, with $(settings_flags "$entry")."
+
+  IFS=x read -r width height <<<"$dimensions"
+  if awk -v w="$width" -v h="$height" -v tolerance=0.01 \
+    'BEGIN { d = w * 9 - h * 16; if (d < 0) d = -d; exit !(d > h * 16 * tolerance) }'; then
+    note "The GIF is $dimensions, not 16:9. X displays 16:9 GIFs best, so record the video at 16:9 when you can."
+  fi
+  local full_dimensions
+  full_dimensions=$(frame_size "$reference_directory")
+  if [ "$status" -eq 3 ]; then
+    note "$(basename -- "$output_path") is $size, over the $max_size MB limit with every setting tried. X rejects GIFs over 15 MB uploaded from its website. Shorten it with --start and --end, leave the quality options unset so make-gif can step down, or pass --max-size 0 if the GIF is not for X."
+  elif [ "$dimensions" != "$full_dimensions" ]; then
+    note "make-gif went down from $full_dimensions to $dimensions to fit under $max_size MB. A shorter clip keeps more resolution: trim it with --start and --end."
+  fi
+}
+
+settings_flags() {
+  local height quality motion_quality lossy_quality
+  read -r height quality motion_quality lossy_quality <<<"$1"
+  printf -- '--height %s --quality %s --motion-quality %s --lossy-quality %s' \
+    "$height" "$quality" "$motion_quality" "$lossy_quality"
+}
+
+probe_stream() {
+  local input=$1 key=$2
+  ffprobe -v error -select_streams v:0 -show_entries "stream=$key" -of default=noprint_wrappers=1:nokey=1 "$input" 2>/dev/null | head -n 1 || true
+}
+
+frame_size() {
+  ffprobe -v error -show_entries stream=width,height -of csv=s=x:p=0 "$1/frame000001.png"
+}
+
+file_size() {
+  wc -c <"$1" | tr -d ' '
+}
+
+format_size() {
+  awk -v bytes="$1" 'BEGIN { if (bytes < 100000) printf "%d KB", bytes / 1000; else printf "%.1f MB", bytes / 1000000 }'
+}
+
+fits() {
+  is_unlimited "$2" || awk -v bytes="$1" -v max="$2" 'BEGIN { exit !(bytes <= max * 1000000) }'
+}
+
+is_unlimited() {
+  awk -v max="$1" 'BEGIN { exit !(max == 0) }'
+}
+
+require_tools() {
+  local tool missing=''
+  for tool in ffmpeg ffprobe gifski ssimulacra2; do
+    command -v "$tool" >/dev/null || missing="$missing $tool"
+  done
+  [ -z "$missing" ] ||
+    fail "Missing:$missing. make-gif reads video with ffmpeg and ffprobe, encodes the GIF with gifski and compares resolutions with ssimulacra2 from JPEG XL. Install them with 'brew install ffmpeg gifski jpeg-xl', then rerun."
+}
+
+integer_option() {
+  local name=$1 minimum=$2 maximum=$3 value=$4
+  if [[ "$value" =~ ^[0-9]+$ ]] && [ "$value" -ge "$minimum" ] && [ "$value" -le "$maximum" ]; then
+    printf '%s' "$value"
+    return
+  fi
+  if [ "$name" = --fps ] && [[ "$value" =~ ^[0-9]+$ ]] && [ "$value" -gt 50 ]; then
+    usage_error "--fps is $value, but GIFs cannot play faster than 50 fps: GIF frame delays are whole hundredths of a second, and browsers slow down any delay under 2. Use 30, the rate known to work on X."
+  fi
+  usage_error "$name takes a whole number from $minimum to $maximum, but got '$value'."
+}
+
+note() {
+  echo "make-gif: $*" >&2
+}
+
+fail() {
+  note "$*"
+  exit 1
+}
+
+usage_error() {
+  note "$*"
+  echo "Run 'make-gif --help' for usage." >&2
+  exit 2
+}
+
+main "$@"
